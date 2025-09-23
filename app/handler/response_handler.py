@@ -372,6 +372,7 @@ def _extract_tool_calls(
 def _handle_gemini_stream_response(
     response: Dict[str, Any], model: str, stream: bool
 ) -> Dict[str, Any]:
+    return response
     # Early return raw Gemini response if no uploader configured and contains inline images
     if not is_image_upload_configured(settings) and _has_inline_image_part(response):
         return response
@@ -393,6 +394,7 @@ def _handle_gemini_stream_response(
 def _handle_gemini_normal_response(
     response: Dict[str, Any], model: str, stream: bool
 ) -> Dict[str, Any]:
+    return response
     # Early return raw Gemini response if no uploader configured and contains inline images
     if not is_image_upload_configured(settings) and _has_inline_image_part(response):
         return response
