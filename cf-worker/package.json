@@ -1,0 +1,27 @@
+{
+  "name": "gemini-balance-worker-fy",
+  "version": "1.0.0",
+  "description": "Cloudflare Worker for Gemini API proxy with load balancing",
+  "main": "src/index.js",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "vitest": "^1.0.0",
+    "wrangler": "^4.38.0"
+  },
+  "keywords": [
+    "cloudflare",
+    "worker",
+    "gemini",
+    "api",
+    "proxy",
+    "load-balancer",
+    "javascript"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

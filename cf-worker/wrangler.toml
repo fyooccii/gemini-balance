@@ -1,0 +1,33 @@
+name = "gemini-balance-worker-fy"
+main = "src/index.js"
+compatibility_date = "2024-11-15"
+
+# Variables for all environments
+[vars]
+BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+TEST_MODEL = "gemini-1.5-flash"
+MAX_FAILURES = 3
+TIMEOUT = 120000
+R2_PUBLIC_DOMAIN = "https://gemini-bucket.fy.js.cn"
+# \u56fe\u6587\u6a21\u578b\u5217\u8868\uff0c\u8fd9\u4e9b\u6a21\u578b\u5c06\u4f7f\u7528 IMAGE_API_KEYS \u5bc6\u94a5\u6c60
+IMAGE_MODELS = "gemini-2.5-flash-image-preview"
+
+# KV namespace for storing key states and failure counts
+[[kv_namespaces]]
+binding = "GEMINI_API_KEYS"
+id = "2f3c3dfcc18f45d892897cf0e110e421"      # Replace with your actual KV namespace ID
+
+# R2 bucket for media storage
+[[r2_buckets]]
+binding = "GEMINI_BUCKET"
+bucket_name = "gemini-bucket"
+
+# Production environment
+# [env.production]
+# name = "gemini-balance-worker-fy"
+# vars = { ENVIRONMENT = "production", MAX_FAILURES = 3 }
+
+
+# Optional: Add observability
+[observability]
+enabled = true
