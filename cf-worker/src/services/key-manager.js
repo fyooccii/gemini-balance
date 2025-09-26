@@ -33,14 +33,8 @@ export class KeyManager {
     }
 
     const apiKeysStr = this.env[envKey];
-    if (!apiKeysStr && poolType !== 'DEFAULT') {
-      // 非默认池为空时降级
-      console.log(`${poolType} pool empty, falling back to DEFAULT`);
-      return this.parseApiKeys('DEFAULT');
-    }
-
     if (!apiKeysStr) {
-      console.warn(`No ${envKey} found in environment`);
+      console.warn(`No ${envKey} found in environment for ${poolType} pool`);
       return [];
     }
 
@@ -208,6 +202,13 @@ export class KeyManager {
         successCount: keyInfo.successCount || 0,
         lastCallTime: keyInfo.lastCallTime,
         updatedAt: Date.now(),
+        // 重试统计
+        retryStats: keyInfo.retryStats || {
+          totalRetries: 0,
+          successfulRetries: 0,
+          avgRetryDelay: 0,
+          lastRetryTime: undefined
+        }
       };
 
       await this.env.GEMINI_API_KEYS.put(newKey, JSON.stringify(unified));
@@ -225,6 +226,15 @@ export class KeyManager {
     const hashBuffer = await crypto.subtle.digest('SHA-256', data);
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  /**
+   * Get unified display ID for API key (for consistent logging)
+   * Returns format: "...{hash后8位}"
+   */
+  async getKeyDisplayId(apiKey) {
+    const keyHash = await this.hashKey(apiKey);
+    return `...${keyHash.slice(-8)}`;
   }
 
   /**
@@ -300,8 +310,9 @@ export class KeyManager {
         keyInfo.callCount > 0
           ? Math.round((keyInfo.successCount / keyInfo.callCount) * 100)
           : 0;
+      const keyDisplayId = await this.getKeyDisplayId(apiKey);
       console.log(
-        `API call recorded for ${apiKey} - Total: ${keyInfo.callCount}, Success: ${keyInfo.successCount}, Rate: ${successRate}%`
+        `API call recorded for ${keyDisplayId} - Total: ${keyInfo.callCount}, Success: ${keyInfo.successCount}, Rate: ${successRate}%`
       );
 
       return keyInfo;
@@ -318,12 +329,6 @@ export class KeyManager {
     console.log(`Getting next key from ${poolName} pool`);
 
     const validKeys = await this.getValidKeys(poolType);
-
-    if (validKeys.length === 0 && poolType === 'IMAGE') {
-      // 图文池无可用密钥时降级到默认池
-      console.log('IMAGE pool exhausted, falling back to DEFAULT pool');
-      return this.getNextWorkingKey('DEFAULT');
-    }
 
     if (validKeys.length === 0) {
       console.error(`No valid API keys available in ${poolName} pool`);
@@ -414,9 +419,33 @@ export class KeyManager {
     const randomIndex = Math.floor(Math.random() * validKeys.length);
     const selectedKey = validKeys[randomIndex];
 
-    console.log(`Selected random API key: ${selectedKey}`);
+    const keyDisplayId = await this.getKeyDisplayId(selectedKey);
+    console.log(`Selected random API key: ${keyDisplayId}`);
     return selectedKey;
   }
+
+  /**
+   * Get alternative key (excluding specified keys) without affecting main rotation
+   */
+  async getAlternativeKey(excludeKeys = [], poolType = 'DEFAULT') {
+    const allKeys = await this.getValidKeys(poolType);
+    const availableKeys = allKeys.filter(key => !excludeKeys.includes(key));
+
+    if (availableKeys.length === 0) {
+      console.log(`No alternative keys available in ${poolType} pool after excluding ${excludeKeys.length} keys`);
+      return null;
+    }
+
+    // 随机选择一个备用密钥
+    const randomIndex = Math.floor(Math.random() * availableKeys.length);
+    const selectedKey = availableKeys[randomIndex];
+
+    const keyHash = await this.hashKey(selectedKey);
+    console.log(`Selected alternative key from ${poolType} pool: ...${keyHash.slice(-8)}`);
+
+    return selectedKey;
+  }
+
 
   /**
    * Handle API failure with time decay support
@@ -473,7 +502,8 @@ export class KeyManager {
 
       await this.updateKeyInfo(keyInfo);
 
-      console.log(`Reset failure count for key in ${poolType} pool: ${apiKey}`);
+      const keyDisplayId = await this.getKeyDisplayId(apiKey);
+      console.log(`Reset failure count for key in ${poolType} pool: ${keyDisplayId}`);
       return true;
     } catch (error) {
       console.error('Error resetting key failure count:', error);
@@ -481,127 +511,7 @@ export class KeyManager {
     }
   }
 
-  /**
-   * Reset failure counts for all keys
-   */
-  async resetAllFailureCounts(poolType = 'DEFAULT') {
-    try {
-      const apiKeys = this.parseApiKeys(poolType);
 
-      for (const apiKey of apiKeys) {
-        await this.resetKeyFailureCount(apiKey, poolType);
-      }
 
-      console.log(`Reset failure counts for all keys in ${poolType} pool`);
-    } catch (error) {
-      console.error('Error resetting all failure counts:', error);
-    }
-  }
 
-  /**
-   * Get keys categorized by status
-   */
-  async getKeysByStatus(poolType = 'DEFAULT') {
-    const keyInfos = await this.getAllKeyInfos(poolType);
-    const validKeys = {};
-    const invalidKeys = {};
-
-    for (const keyInfo of keyInfos) {
-      const keyId = keyInfo.key;
-      if (keyInfo.isValid) {
-        validKeys[keyId] = keyInfo;
-      } else {
-        invalidKeys[keyId] = keyInfo;
-      }
-    }
-
-    return { validKeys, invalidKeys };
-  }
-
-  /**
-   * Verify a specific API key by making a test request
-   */
-  async verifyKey(apiKey) {
-    try {
-      // Import GeminiApiClient here to avoid circular dependency
-      const { GeminiApiClient } = await import('./api-client.js');
-      const apiClient = new GeminiApiClient(this.env);
-
-      // Make a simple test request
-      const testRequest = {
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: 'hi' }],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.7,
-          topP: 1.0,
-          maxOutputTokens: 10,
-        },
-      };
-
-      await apiClient.generateContent(testRequest, this.env.TEST_MODEL, apiKey);
-
-      // If successful, reset failure count (in DEFAULT pool for testing)
-      await this.resetKeyFailureCount(apiKey, 'DEFAULT');
-
-      return { isValid: true };
-    } catch (error) {
-      const keyHash = await this.hashKey(apiKey);
-      console.error(`Key verification failed for ...${keyHash.slice(-8)}:`, error);
-
-      // Increment failure count (in DEFAULT pool for testing)
-      const keyInfo = await this.getKeyInfo(apiKey, 'DEFAULT');
-      keyInfo.failureCount += 1;
-      keyInfo.lastFailureTime = Date.now();
-      keyInfo.isValid = keyInfo.failureCount < this.maxFailures;
-      keyInfo.poolType = 'DEFAULT';
-
-      await this.updateKeyInfo(keyInfo);
-
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      return { isValid: false, error: errorMessage };
-    }
-  }
-
-  /**
-   * Get statistics about key usage
-   */
-  async getKeyStatistics(poolType = 'DEFAULT') {
-    const keyInfos = await this.getAllKeyInfos(poolType);
-
-    const totalKeys = keyInfos.length;
-    const validKeys = keyInfos.filter(info => info.isValid).length;
-    const invalidKeys = totalKeys - validKeys;
-    const averageFailureCount =
-      keyInfos.length > 0
-        ? keyInfos.reduce((sum, info) => sum + info.failureCount, 0) /
-          keyInfos.length
-        : 0;
-
-    // Calculate call statistics
-    const totalCalls = keyInfos.reduce(
-      (sum, info) => sum + (info.callCount || 0),
-      0
-    );
-    const totalSuccessCalls = keyInfos.reduce(
-      (sum, info) => sum + (info.successCount || 0),
-      0
-    );
-    const overallSuccessRate =
-      totalCalls > 0 ? Math.round((totalSuccessCalls / totalCalls) * 100) : 0;
-
-    return {
-      totalKeys,
-      validKeys,
-      invalidKeys,
-      averageFailureCount: Math.round(averageFailureCount * 100) / 100,
-      totalCalls,
-      totalSuccessCalls,
-      overallSuccessRate,
-    };
-  }
 }

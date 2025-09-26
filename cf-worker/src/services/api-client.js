@@ -1,4 +1,6 @@
 import { MediaStorageService } from './media-storage.js';
+import { ImageGenerationValidator } from '../utils/image-validator.js';
+import { RequestAnalyzer } from '../utils/request-analyzer.js';
 
 export class GeminiApiClient {
   constructor(env) {
@@ -6,6 +8,181 @@ export class GeminiApiClient {
       env.BASE_URL || 'https://generativelanguage.googleapis.com/v1beta';
     this.timeout = parseInt(env.TIMEOUT) || 120000;
     this.mediaStorage = new MediaStorageService(env);
+    this.imageValidator = new ImageGenerationValidator(env);
+    this.requestAnalyzer = new RequestAnalyzer(env);
+
+    // 重试配置
+    this.retryAttempts = parseInt(env.RETRY_ATTEMPTS) || 3;
+    this.retryDelayMs = parseInt(env.RETRY_DELAY_MS) || 1000;
+    this.enableJitter = env.ENABLE_RETRY_JITTER === 'true';
+
+    // 图片生成相关配置
+    this.enableImageValidation = env.ENABLE_IMAGE_VALIDATION !== 'false';
+    this.imageRetryAttempts = parseInt(env.IMAGE_RETRY_ATTEMPTS) || 2;
+  }
+
+  /**
+   * Get unified display ID for API key (for consistent logging)
+   * Returns format: "...{hash后8位}"
+   */
+  async getKeyDisplayId(apiKey) {
+    const encoder = new TextEncoder();
+    const data = encoder.encode(apiKey);
+    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    const keyHash = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+    return `...${keyHash.slice(-8)}`;
+  }
+
+  /**
+   * Sleep for the specified number of milliseconds
+   */
+  sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Calculate retry delay with exponential backoff and optional jitter
+   */
+  calculateRetryDelay(attempt, baseDelay) {
+    const exponentialDelay = baseDelay * Math.pow(2, attempt - 1);
+    const jitter = this.enableJitter ? Math.random() * 1000 : 0; // 0-1秒随机抖动
+    return Math.min(exponentialDelay + jitter, 10000); // 最大10秒
+  }
+
+  /**
+   * Check if an error is retryable (network/server errors)
+   */
+  isRetryableError(error) {
+    if (!error || !error.message) return false;
+
+    // 解析 API_ERROR:status:message 格式
+    if (error.message.startsWith('API_ERROR:')) {
+      const statusCode = parseInt(error.message.split(':')[1]);
+
+      // 可重试的状态码
+      const retryableStatus = [408, 500, 502, 503, 504];
+      return retryableStatus.includes(statusCode);
+    }
+
+    // 网络错误通常可重试
+    if (error.name === 'AbortError' || error.message.includes('timeout')) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Check if error requires switching API key (auth/quota errors)
+   */
+  shouldSwitchKey(error) {
+    if (!error || !error.message) return false;
+
+    if (error.message.startsWith('API_ERROR:')) {
+      const statusCode = parseInt(error.message.split(':')[1]);
+
+      // 需要切换密钥的状态码
+      const keySwitchStatus = [401, 403, 429];
+      return keySwitchStatus.includes(statusCode);
+    }
+
+    return false;
+  }
+
+  /**
+   * 检查是否为图片生成失败错误
+   * @param {Error} error - 错误对象
+   * @returns {boolean} 是否为图片生成失败错误
+   */
+  isImageGenerationFailure(error) {
+    if (!error || !error.message) return false;
+
+    return error.message.includes('IMAGE_GENERATION_FAILED') ||
+           error.message.includes('NO_IMAGE_GENERATED') ||
+           error.message.includes('INVALID_IMAGE_DATA');
+  }
+
+  /**
+   * 验证响应是否包含预期的图片内容
+   * @param {Object} response - API 响应
+   * @param {string} model - 模型名称
+   * @param {Object} requestPayload - 原始请求载荷
+   * @param {string} apiKey - 使用的 API 密钥（未使用但保持接口兼容）
+   * @returns {Promise<Object>} 验证后的响应
+   */
+  async validateImageGenerationResponse(response, model, requestPayload, apiKey = null) {
+    if (!this.enableImageValidation) {
+      return response;
+    }
+
+    // 检查是否应该生成图片
+    const shouldGenerateImage = this.requestAnalyzer.isImageModel(model) ||
+                               this.imageValidator.shouldGenerateImage(model, requestPayload);
+
+    if (!shouldGenerateImage) {
+      // 不需要验证图片生成
+      return response;
+    }
+
+    // 执行验证
+    const validationResult = this.imageValidator.validateImageGeneration(response, model);
+
+    // 如果没有生成有效图片，抛出错误触发重试机制
+    if (!validationResult.hasValidImage) {
+      const failureType = validationResult.imageCount === 0 ? 'NO_IMAGE_GENERATED' : 'INVALID_IMAGE_DATA';
+      const errorMessage = `Expected image generation but received ${validationResult.validImageCount}/${validationResult.imageCount} valid images`;
+
+      // 创建包含失败类型的错误对象
+      const error = new Error(`IMAGE_GENERATION_FAILED:${failureType}:${errorMessage}`);
+      error.failureType = failureType;
+      error.validationResult = validationResult;
+
+      // 抛出特殊错误以触发重试机制
+      throw error;
+    }
+
+    return response;
+  }
+
+  /**
+   * 从图片生成错误中提取失败类型
+   * @param {Error} error - 错误对象
+   * @returns {string} 失败类型
+   */
+  extractImageFailureType(error) {
+    if (error.failureType) {
+      return error.failureType;
+    }
+
+    if (error.message && error.message.includes('IMAGE_GENERATION_FAILED:')) {
+      const parts = error.message.split(':');
+      return parts[1] || 'UNKNOWN';
+    }
+
+    return 'UNKNOWN';
+  }
+
+  /**
+   * Retry wrapper for API operations
+   */
+  async withRetry(operation, options = {}) {
+    const { maxAttempts = this.retryAttempts, baseDelay = this.retryDelayMs } = options;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        // 不可重试或已达最大重试次数，直接抛出错误
+        if (!this.isRetryableError(error) || attempt === maxAttempts) {
+          throw error;
+        }
+
+        const delay = this.calculateRetryDelay(attempt, baseDelay);
+        console.log(`Retry ${attempt}/${maxAttempts} after ${delay}ms: ${error.message}`);
+        await this.sleep(delay);
+      }
+    }
   }
 
   /**
@@ -100,13 +277,16 @@ export class GeminiApiClient {
   async getModels(apiKey) {
     const url = `${this.baseUrl}/models?key=${apiKey}&pageSize=1000`;
 
-    console.log(`Fetching models from: ${url.replace(apiKey, '***')}`);
+    const keyDisplayId = await this.getKeyDisplayId(apiKey);
+    console.log(`Fetching models from: ${url.replace(apiKey, keyDisplayId)}`);
 
-    return await this.makeRequest(url, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+    return await this.withRetry(async () => {
+      return await this.makeRequest(url, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      });
     });
   }
 
@@ -121,16 +301,27 @@ export class GeminiApiClient {
     console.log(`Generating content with model: ${realModel}`);
     console.log(`Request payload:`, JSON.stringify(payload, null, 2));
 
-    const response = await this.makeRequest(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
+    const response = await this.withRetry(async () => {
+      return await this.makeRequest(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
     });
+
+    // 验证图片生成（如果需要）
+    const validatedResponse = await this.validateImageGenerationResponse(
+      response,
+      model,
+      payload,
+      apiKey
+    );
+
     // 处理响应中的媒体内容
     const processedResponse = await this.mediaStorage.processMediaInResponse(
-      response
+      validatedResponse
     );
     console.log(
       `Response received:`,
@@ -147,7 +338,7 @@ export class GeminiApiClient {
     const payload = this.buildPayload(request, model);
     const url = `${this.baseUrl}/models/${realModel}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
-    console.log(`Streaming content generation with model: ${realModel}`);
+    console.log(`Streaming content generation with model: ${realModel} (pure passthrough mode)`);
     console.log(`Request payload:`, JSON.stringify(payload, null, 2));
 
     try {
@@ -178,56 +369,33 @@ export class GeminiApiClient {
       }
 
       const reader = response.body.getReader();
-      const encoder = new TextEncoder();
 
       try {
+        console.log('Starting pure passthrough streaming');
+        let chunkCount = 0;
+
         while (true) {
           const { done, value } = await reader.read();
 
           if (done) {
-            console.log('Streaming completed');
+            console.log(`Streaming completed - pure passthrough mode (${chunkCount} chunks processed)`);
             break;
           }
 
-          // Convert Uint8Array to string
-          const chunk = new TextDecoder().decode(value);
-          const lines = chunk.split('\n');
+          chunkCount++;
 
-          for (const line of lines) {
-            if (line.trim() === '') continue;
-
-            // Process SSE data lines
-            if (line.startsWith('data: ')) {
-              const data = line.slice(6); // Remove 'data: ' prefix
-
-              try {
-                // Parse JSON to validate and potentially transform
-                const parsedData = JSON.parse(data);
-
-                // Log the streaming response data
-                console.log(
-                  `Streaming response chunk:`,
-                  JSON.stringify(parsedData, null, 2)
-                );
-
-                // 处理流式响应中的媒体内容
-                const processedData =
-                  await this.mediaStorage.processMediaInResponse(parsedData);
-
-                // Write the processed data back as SSE format
-                await writer.write(
-                  encoder.encode(`data: ${JSON.stringify(processedData)}\n\n`)
-                );
-              } catch (parseError) {
-                console.warn('Failed to parse SSE data:', data);
-                // Write the original line if parsing fails
-                await writer.write(encoder.encode(`${line}\n`));
-              }
-            } else {
-              // Write non-data lines as-is
-              await writer.write(encoder.encode(`${line}\n`));
+          // 可选的调试日志：仅记录前几个块或在开发环境启用
+          if (chunkCount <= 3) {
+            try {
+              const chunk = new TextDecoder().decode(value);
+              console.log(`Streaming response chunk ${chunkCount}:`, chunk.substring(0, 200) + (chunk.length > 200 ? '...' : ''));
+            } catch (e) {
+              console.log(`Streaming response chunk ${chunkCount}: [Binary data, ${value.length} bytes]`);
             }
           }
+
+          // 纯透传：直接转发原始数据，保持完美的实时流式传输
+          await writer.write(value);
         }
       } finally {
         reader.releaseLock();
@@ -239,7 +407,8 @@ export class GeminiApiClient {
         if (error.name === 'AbortError') {
           throw new Error('API_ERROR:408:Stream timeout');
         }
-        if (error.message.startsWith('API_ERROR:')) {
+        if (error.message.startsWith('API_ERROR:') ||
+            error.message.startsWith('IMAGE_GENERATION_FAILED:')) {
           throw error;
         }
       }
@@ -251,60 +420,7 @@ export class GeminiApiClient {
     }
   }
 
-  /**
-   * Count tokens using Gemini API
-   */
-  async countTokens(request, model, apiKey) {
-    const realModel = this.getRealModel(model);
-    const payload = {
-      contents: request.contents || [],
-    };
-    const url = `${this.baseUrl}/models/${realModel}:countTokens?key=${apiKey}`;
 
-    console.log(`Counting tokens with model: ${realModel}`);
 
-    return await this.makeRequest(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-  }
 
-  /**
-   * Embed content using Gemini API
-   */
-  async embedContent(request, model, apiKey) {
-    const realModel = this.getRealModel(model);
-    const url = `${this.baseUrl}/models/${realModel}:embedContent?key=${apiKey}`;
-
-    console.log(`Embedding content with model: ${realModel}`);
-
-    return await this.makeRequest(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(request),
-    });
-  }
-
-  /**
-   * Batch embed contents using Gemini API
-   */
-  async batchEmbedContents(request, model, apiKey) {
-    const realModel = this.getRealModel(model);
-    const url = `${this.baseUrl}/models/${realModel}:batchEmbedContents?key=${apiKey}`;
-
-    console.log(`Batch embedding contents with model: ${realModel}`);
-
-    return await this.makeRequest(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(request),
-    });
-  }
 }

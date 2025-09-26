@@ -4,7 +4,9 @@
   "description": "Cloudflare Worker for Gemini API proxy with load balancing",
   "main": "src/index.js",
   "scripts": {
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "log": "wrangler tail --format pretty",
+    "verify": "wrangler deploy --dry-run"
   },
   "devDependencies": {
     "vitest": "^1.0.0",

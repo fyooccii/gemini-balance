@@ -95,6 +95,63 @@ class Router {
 }
 
 /**
+ * Check if a response is a streaming response
+ */
+function isStreamingResponse(response) {
+  const contentType = response.headers.get('content-type');
+  return contentType && contentType.includes('text/event-stream');
+}
+
+/**
+ * Create a wrapper for streaming response to log when stream completes
+ */
+function createStreamingResponseWrapper(response, logRequestEnd) {
+  if (!response.body) {
+    // No body, log immediately
+    logRequestEnd(response);
+    return response;
+  }
+
+  // Create a transform stream to monitor when the stream ends
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const reader = response.body.getReader();
+
+  // Pipe the original stream through our wrapper
+  (async () => {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+
+        if (done) {
+          console.log('Stream completed, logging request end');
+          logRequestEnd(response);
+          await writer.close();
+          break;
+        }
+
+        await writer.write(value);
+      }
+    } catch (error) {
+      console.error('Error in streaming wrapper:', error);
+      logRequestEnd(response);
+      try {
+        await writer.close();
+      } catch (closeError) {
+        console.error('Failed to close writer:', closeError);
+      }
+    }
+  })();
+
+  // Return new response with wrapped stream
+  return new Response(readable, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+/**
  * CORS headers for cross-origin requests
  */
 const corsHeaders = {
@@ -205,7 +262,14 @@ export default {
         headers,
       });
 
-      return logRequestEnd(finalResponse);
+      // Check if this is a streaming response
+      if (isStreamingResponse(finalResponse)) {
+        // For streaming responses, wrap the stream to log when it completes
+        return createStreamingResponseWrapper(finalResponse, logRequestEnd);
+      } else {
+        // For non-streaming responses, log immediately
+        return logRequestEnd(finalResponse);
+      }
     } catch (error) {
       console.error(
         `Unhandled fetch error [${requestId}] ${method} ${path}:`,

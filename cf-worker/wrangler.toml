@@ -1,33 +1,58 @@
-name = "gemini-balance-worker-fy"
-main = "src/index.js"
-compatibility_date = "2024-11-15"
+# Cloudflare Worker 配置文件
+name = "gemini-balance-worker-fy"    # Worker 部署名称，用于标识此服务
+main = "src/index.js"                # Worker 入口文件路径
+compatibility_date = "2024-11-15"    # Cloudflare Worker API 兼容性日期
 
-# Variables for all environments
+# 环境变量配置 - 适用于所有环境
 [vars]
-BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-TEST_MODEL = "gemini-1.5-flash"
-MAX_FAILURES = 3
-TIMEOUT = 120000
-R2_PUBLIC_DOMAIN = "https://gemini-bucket.fy.js.cn"
-# \u56fe\u6587\u6a21\u578b\u5217\u8868\uff0c\u8fd9\u4e9b\u6a21\u578b\u5c06\u4f7f\u7528 IMAGE_API_KEYS \u5bc6\u94a5\u6c60
-IMAGE_MODELS = "gemini-2.5-flash-image-preview"
 
-# KV namespace for storing key states and failure counts
+# === API 服务基础配置 ===
+BASE_URL = "https://generativelanguage.googleapis.com/v1beta"  # Google Gemini API 基础地址
+TEST_MODEL = "gemini-1.5-flash"      # 密钥有效性验证时使用的测试模型（轻量级模型）
+MAX_FAILURES = 3                     # 密钥最大失败次数，超过此数值后密钥将被标记为不可用
+TIMEOUT = 120000                     # HTTP 请求超时时间（毫秒），2分钟
+
+# === 存储服务配置 ===
+R2_PUBLIC_DOMAIN = "https://gemini-bucket.fy.js.cn"  # R2 存储桶的公共访问域名，用于生成媒体文件的访问链接
+IMAGE_MODELS = "gemini-2.5-flash-image-preview"      # 图像生成模型列表（逗号分隔），这些模型将使用 IMAGE_API_KEYS 密钥池
+IMAGE_RETRY_ATTEMPTS = 3             # 图片生成失败时的最大重试次数
+
+# === 图片生成验证配置 ===
+ENABLE_IMAGE_VALIDATION = true       # 是否启用图片生成结果验证，验证响应中是否包含有效的图片数据
+
+# === API 通用重试机制配置 ===
+RETRY_ATTEMPTS = 3                   # 同一密钥下 API 调用失败时的重试次数
+RETRY_DELAY_MS = 1000                # API 重试基础延迟时间（毫秒）
+KEY_SWITCH_ATTEMPTS = 3              # 当前密钥失效后，尝试切换到其他密钥的次数
+ENABLE_RETRY_JITTER = true           # 是否启用重试随机抖动，避免多请求同时重试造成雷群效应
+
+# === 图片生成专用重试延迟配置 ===
+# 这些配置专门用于图片生成失败后的阶梯式延迟重试策略
+IMAGE_RETRY_BASE_DELAY_MS = 2000     # 图片重试基础延迟时间（毫秒），首次重试延迟
+IMAGE_RETRY_MAX_DELAY_MS = 15000     # 图片重试最大延迟时间（毫秒），延迟上限避免过长等待
+IMAGE_KEY_SWITCH_DELAY_MS = 3000     # 图片生成密钥切换时的固定延迟（毫秒）
+IMAGE_RETRY_DELAY_MULTIPLIER = 2.5   # 图片重试延迟倍率，每次重试延迟时间递增倍数
+IMAGE_RETRY_ENABLE_JITTER = true     # 图片重试是否启用随机抖动（±20%），分散并发请求
+
+# === KV 存储配置 ===
+# 用于存储密钥状态、失败计数、轮询索引等持久化数据
 [[kv_namespaces]]
-binding = "GEMINI_API_KEYS"
-id = "2f3c3dfcc18f45d892897cf0e110e421"      # Replace with your actual KV namespace ID
+binding = "GEMINI_API_KEYS"              # 在代码中访问 KV 的绑定名称
+id = "2f3c3dfcc18f45d892897cf0e110e421" # KV 命名空间的实际 ID，需要替换为你的真实 ID
 
-# R2 bucket for media storage
+# === R2 对象存储配置 ===
+# 用于存储图片、音频等媒体文件
 [[r2_buckets]]
-binding = "GEMINI_BUCKET"
-bucket_name = "gemini-bucket"
+binding = "GEMINI_BUCKET"                # 在代码中访问 R2 桶的绑定名称
+bucket_name = "gemini-bucket"            # R2 存储桶的实际名称
 
-# Production environment
+# === 生产环境配置示例（可选） ===
+# 可以为不同环境设置不同的配置参数
 # [env.production]
-# name = "gemini-balance-worker-fy"
-# vars = { ENVIRONMENT = "production", MAX_FAILURES = 3 }
+# name = "gemini-balance-worker-fy-prod"  # 生产环境的 Worker 名称
+# vars = { ENVIRONMENT = "production", MAX_FAILURES = 5 }  # 生产环境专用变量
 
-
-# Optional: Add observability
+# === 可观测性配置 ===
+# 启用 Cloudflare 的监控和分析功能，用于性能监控和错误追踪
 [observability]
-enabled = true
+enabled = true                           # 启用可观测性功能，包括日志、指标和分布式追踪

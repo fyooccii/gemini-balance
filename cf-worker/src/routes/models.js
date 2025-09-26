@@ -31,7 +31,8 @@ export async function handleGeminiModels(request, env, ctx) {
       );
     }
 
-    console.log(`Using API key: ${apiKey}`);
+    const keyDisplayId = await keyManager.getKeyDisplayId(apiKey);
+    console.log(`Using API key: ${keyDisplayId}`);
 
     const apiClient = new GeminiApiClient(env);
     const modelsData = await apiClient.getModels(apiKey);

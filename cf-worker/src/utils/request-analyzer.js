@@ -5,7 +5,11 @@ export class RequestAnalyzer {
   constructor(env) {
     // 从环境变量解析图文模型列表
     this.imageModels = env.IMAGE_MODELS?.split(',').map(m => m.trim()) || [];
-    console.log(`RequestAnalyzer initialized with IMAGE_MODELS: ${this.imageModels.join(', ') || 'none'}`);
+    console.log(
+      `RequestAnalyzer initialized with IMAGE_MODELS: ${
+        this.imageModels.join(', ') || 'none'
+      }`
+    );
   }
 
   /**
